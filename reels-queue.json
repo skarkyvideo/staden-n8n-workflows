@@ -1,0 +1,940 @@
+{
+  "name": "Schedule Reels to Instagram and Facebook from a data table queue",
+  "nodes": [
+    {
+      "id": "ec323315-0a6c-43c0-8b7f-3a785942c3d1",
+      "name": "Sticky Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -660,
+        -200
+      ],
+      "parameters": {
+        "content": "## Schedule Reels to Instagram and Facebook from a queue\nAdd a row with a video URL and a caption, and this workflow publishes it as a Reel on both your Instagram business account and your Facebook Page, then writes the result back to the row.\n\n### Who is this for\nCreators, agencies and small businesses that already produce short vertical videos (for example YouTube Shorts or TikToks) and want them on Instagram and Facebook without uploading twice by hand.\n\n### How it works\n1. Every 15 minutes the **reels_queue** data table is checked for rows with status **queued** whose **publishAt** time has passed. One video is handled per run.\n2. **Instagram:** creates a Reel container from the video URL, waits for Instagram to process it (checking every 30 seconds, up to 10 times), then publishes it.\n3. **Facebook:** gets a Page token, starts a Reel upload, lets Facebook fetch the video from the URL, then publishes it.\n4. Both results are combined and the row is updated to **published**, **partial** or **failed**, with the post IDs and any error.\n\n### Setup (about 15 minutes)\n1. Create a data table named **reels_queue** with the columns videoUrl, caption, publishAt, status, igMediaId, fbVideoId, error, publishedAt (all text).\n2. Create a Facebook Graph API credential with a token that has instagram_content_publish, pages_manage_posts, pages_read_engagement and pages_show_list.\n3. In **Settings**, enter your Instagram business account ID and Facebook Page ID.\n4. Add a test row (status: queued) and click **Run now**. With **testMode** on, Instagram stops before publishing and Facebook saves a draft.\n5. Turn **testMode** off and activate the workflow.\n\n### Good to know\n- The video URL must be a direct, public link to an MP4 (H.264/AAC, 9:16, 3 to 90 seconds).\n- Leave publishAt empty to publish as soon as possible, or use an ISO date such as 2026-12-24T18:00:00+01:00.",
+        "color": 4,
+        "width": 580,
+        "height": 1080
+      }
+    },
+    {
+      "id": "76de9fb8-043c-4052-a93d-ee0bf9a57c5d",
+      "name": "Every 15 minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        140
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 15
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "abea4198-88c8-4d67-8595-cf4dfb23a210",
+      "name": "Settings",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        220,
+        230
+      ],
+      "parameters": {
+        "mode": "manual",
+        "includeOtherFields": false,
+        "assignments": {
+          "assignments": [
+            {
+              "id": "a1",
+              "name": "instagramUserId",
+              "value": "YOUR_INSTAGRAM_BUSINESS_ACCOUNT_ID",
+              "type": "string"
+            },
+            {
+              "id": "a2",
+              "name": "facebookPageId",
+              "value": "YOUR_FACEBOOK_PAGE_ID",
+              "type": "string"
+            },
+            {
+              "id": "a3",
+              "name": "graphVersion",
+              "value": "v23.0",
+              "type": "string"
+            },
+            {
+              "id": "a4",
+              "name": "testMode",
+              "value": true,
+              "type": "boolean"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "executeOnce": true
+    },
+    {
+      "id": "e9f4de13-4b46-4f54-a423-77b18826f511",
+      "name": "Read the queue",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        440,
+        230
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "reels_queue"
+        },
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "status",
+              "condition": "eq",
+              "keyValue": "queued"
+            }
+          ]
+        },
+        "returnAll": true
+      },
+      "executeOnce": true,
+      "alwaysOutputData": true
+    },
+    {
+      "id": "b98ea79e-3cc2-4d60-b08f-cd69ff0f293b",
+      "name": "Pick the next due video",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        230
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// One video per run keeps you well inside Meta's publishing limits.\nconst now = Date.now();\nconst due = $input.all().map(i => i.json)\n  .filter(r => r && r.id && r.videoUrl && (!r.publishAt || Date.parse(r.publishAt) <= now))\n  .sort((a, b) => (Date.parse(a.publishAt || 0) || 0) - (Date.parse(b.publishAt || 0) || 0));\nif (!due.length) return [];\nconst r = due[0];\nconst caption = String(r.caption || '');\nreturn [{ json: { rowId: r.id, videoUrl: r.videoUrl, igCaption: caption.slice(0, 2200), fbDescription: caption } }];"
+      }
+    },
+    {
+      "id": "c29ed9ac-28f1-4933-ac1f-1f402b58cd0a",
+      "name": "Instagram: create Reel container",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        960,
+        80
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'https://graph.facebook.com/' + $('Settings').first().json.graphVersion + '/' + $('Settings').first().json.instagramUserId + '/media' }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "facebookGraphApi",
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "media_type",
+              "value": "REELS"
+            },
+            {
+              "name": "video_url",
+              "value": "={{ $json.videoUrl }}"
+            },
+            {
+              "name": "caption",
+              "value": "={{ $json.igCaption }}"
+            },
+            {
+              "name": "share_to_feed",
+              "value": "true"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "d7b7aff4-4e09-41f0-941d-51eb920fa9c4",
+      "name": "Wait for Instagram to process",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        1180,
+        80
+      ],
+      "parameters": {
+        "amount": 30
+      }
+    },
+    {
+      "id": "33fa99ce-1728-4f54-a2cf-0a9159c7ee4b",
+      "name": "Instagram: check status",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1400,
+        80
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ 'https://graph.facebook.com/' + $('Settings').first().json.graphVersion + '/' + ($('Instagram: create Reel container').first().json.id || 'missing') }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "facebookGraphApi",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "fields",
+              "value": "status_code,status"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "71c06485-093a-43f3-a7aa-03cc80bc0162",
+      "name": "Ready to publish?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1620,
+        80
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.status_code }}",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              },
+              "rightValue": "FINISHED"
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "543d8b96-37ae-4d38-af5c-80dddfee0127",
+      "name": "Test mode?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1840,
+        -20
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $('Settings').first().json.testMode }}",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "d6468ea6-8a49-4394-a96b-56d57a915409",
+      "name": "Instagram result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2280,
+        80
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Turns whichever Instagram step ended the run into one clear result.\nconst j = $input.first().json || {};\nconst testMode = $('Settings').first().json.testMode;\nconst container = (() => { try { return $('Instagram: create Reel container').first().json; } catch (e) { return {}; } })();\nlet ok = false, id = '', error = '';\nif (j.status_code === 'FINISHED' && testMode) { ok = true; id = 'test:' + container.id; }\nelse if (j.id && !j.status_code) { ok = true; id = j.id; }\nelse error = (container.error && container.error.message) || (j.error && j.error.message) || ('Instagram status: ' + (j.status_code || 'unknown') + (j.status ? ' (' + j.status + ')' : ''));\nreturn [{ json: { instagram: { ok, id, error } } }];"
+      }
+    },
+    {
+      "id": "ce3a5ee4-f05f-4d80-823c-543acbe31dd0",
+      "name": "Instagram: publish Reel",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2060,
+        60
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'https://graph.facebook.com/' + $('Settings').first().json.graphVersion + '/' + $('Settings').first().json.instagramUserId + '/media_publish' }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "facebookGraphApi",
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "creation_id",
+              "value": "={{ $('Instagram: create Reel container').first().json.id }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "abae7af4-33f3-4aa9-8bce-a08512af057c",
+      "name": "Still processing?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1840,
+        180
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.status_code === 'IN_PROGRESS' && $runIndex < 10 }}",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "f0244342-307e-40c3-8406-3a2fe645a889",
+      "name": "Run now",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        320
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "2304fa78-b735-467d-901f-79812b1902cc",
+      "name": "Facebook: get Page token",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        960,
+        480
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ 'https://graph.facebook.com/' + $('Settings').first().json.graphVersion + '/' + $('Settings').first().json.facebookPageId }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "facebookGraphApi",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "fields",
+              "value": "access_token"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "e82d9113-58c5-4273-a95a-c9dafbcae1ce",
+      "name": "Facebook: start Reel upload",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1180,
+        480
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'https://graph.facebook.com/' + $('Settings').first().json.graphVersion + '/' + $('Settings').first().json.facebookPageId + '/video_reels' }}",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "access_token",
+              "value": "={{ $('Facebook: get Page token').first().json.access_token }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "upload_phase",
+              "value": "start"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "16e420f2-e840-4b2f-8bcd-18a46e8e13c0",
+      "name": "Facebook: upload video from URL",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1400,
+        480
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.upload_url }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "={{ 'OAuth ' + $('Facebook: get Page token').first().json.access_token }}"
+            },
+            {
+              "name": "file_url",
+              "value": "={{ $('Pick the next due video').first().json.videoUrl }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 180000
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "fc645b2a-0c92-4300-a83f-58c0fa60b1c9",
+      "name": "Facebook: finish and publish Reel",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1620,
+        480
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'https://graph.facebook.com/' + $('Settings').first().json.graphVersion + '/' + $('Settings').first().json.facebookPageId + '/video_reels' }}",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "access_token",
+              "value": "={{ $('Facebook: get Page token').first().json.access_token }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "upload_phase",
+              "value": "finish"
+            },
+            {
+              "name": "video_id",
+              "value": "={{ $('Facebook: start Reel upload').first().json.video_id }}"
+            },
+            {
+              "name": "video_state",
+              "value": "={{ $('Settings').first().json.testMode ? 'DRAFT' : 'PUBLISHED' }}"
+            },
+            {
+              "name": "description",
+              "value": "={{ $('Pick the next due video').first().json.fbDescription }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "f5485734-3c87-4ee2-b0bc-82a6990fa818",
+      "name": "Facebook result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1840,
+        480
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Finds the first Facebook step that failed, if any.\nconst steps = ['Facebook: get Page token', 'Facebook: start Reel upload', 'Facebook: upload video from URL', 'Facebook: finish and publish Reel'];\nlet error = '';\nfor (const s of steps) {\n  let j = {}; try { j = $(s).first().json || {}; } catch (e) { error = s + ' did not run'; break; }\n  if (j.error) { error = s + ': ' + (j.error.message || JSON.stringify(j.error)).slice(0, 300); break; }\n}\nconst fin = (() => { try { return $('Facebook: finish and publish Reel').first().json; } catch (e) { return {}; } })();\nconst ok = !error && fin.success === true;\nconst videoId = (() => { try { return $('Facebook: start Reel upload').first().json.video_id || ''; } catch (e) { return ''; } })();\nreturn [{ json: { facebook: { ok, id: ok ? String(videoId) : '', error: ok ? '' : (error || 'Facebook did not confirm the Reel') } } }];"
+      }
+    },
+    {
+      "id": "f867f720-297c-42a8-9579-34f2144c4361",
+      "name": "Both platforms done",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3.2,
+      "position": [
+        2520,
+        260
+      ],
+      "parameters": {
+        "mode": "combine",
+        "combineBy": "combineByPosition",
+        "options": {}
+      }
+    },
+    {
+      "id": "676bb08e-62c1-4121-9ccd-4eae4c57a8cc",
+      "name": "Work out the new status",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2740,
+        260
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const j = $input.first().json;\nconst ig = j.instagram || {}, fb = j.facebook || {};\nconst status = ig.ok && fb.ok ? ($('Settings').first().json.testMode ? 'tested' : 'published') : (ig.ok || fb.ok ? 'partial' : 'failed');\nconst error = [ig.ok ? '' : 'Instagram: ' + ig.error, fb.ok ? '' : 'Facebook: ' + fb.error].filter(Boolean).join(' | ').slice(0, 500);\nreturn [{ json: { rowId: $('Pick the next due video').first().json.rowId, status, igMediaId: ig.id || '', fbVideoId: fb.id || '', error, publishedAt: new Date().toISOString() } }];"
+      }
+    },
+    {
+      "id": "215af826-c933-472c-a9c9-a7f23b6b219c",
+      "name": "Update the queue row",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        2960,
+        260
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "update",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "reels_queue"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "id",
+              "condition": "eq",
+              "keyValue": "={{ $json.rowId }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "matchingColumns": [],
+          "value": {
+            "status": "={{ $json.status }}",
+            "igMediaId": "={{ $json.igMediaId }}",
+            "fbVideoId": "={{ $json.fbVideoId }}",
+            "error": "={{ $json.error }}",
+            "publishedAt": "={{ $json.publishedAt }}"
+          },
+          "schema": [
+            {
+              "id": "status",
+              "displayName": "status",
+              "type": "string",
+              "display": true,
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "igMediaId",
+              "displayName": "igMediaId",
+              "type": "string",
+              "display": true,
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "fbVideoId",
+              "displayName": "fbVideoId",
+              "type": "string",
+              "display": true,
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "error",
+              "displayName": "error",
+              "type": "string",
+              "display": true,
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "publishedAt",
+              "displayName": "publishedAt",
+              "type": "string",
+              "display": true,
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "sec-1",
+      "name": "Sticky Note1",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -60,
+        -40
+      ],
+      "parameters": {
+        "content": "### 1. Find the next video\nRuns every 15 minutes (or click **Run now**). Reads the **reels_queue** data table and picks the oldest queued row whose publishAt time has passed. Your IDs and **testMode** live in **Settings**.",
+        "width": 900,
+        "height": 520,
+        "color": 7
+      }
+    },
+    {
+      "id": "sec-2",
+      "name": "Sticky Note2",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        900,
+        -140
+      ],
+      "parameters": {
+        "content": "### 2. Instagram Reel\nCreates a Reel container from the video URL, then waits and checks the processing status every 30 seconds (up to 10 times) before publishing. In test mode it stops right before publishing.",
+        "width": 1540,
+        "height": 500,
+        "color": 7
+      }
+    },
+    {
+      "id": "sec-3",
+      "name": "Sticky Note3",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        900,
+        380
+      ],
+      "parameters": {
+        "content": "### 3. Facebook Reel\nGets a Page token, starts a Reel upload, lets Facebook pull the video from the URL and publishes it. In test mode the Reel is saved as a draft.",
+        "width": 1140,
+        "height": 300,
+        "color": 7
+      }
+    },
+    {
+      "id": "sec-4",
+      "name": "Sticky Note4",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        2480,
+        140
+      ],
+      "parameters": {
+        "content": "### 4. Save the result\nCombines both results and updates the queue row to published, partial or failed, with the post IDs and any error message.",
+        "width": 700,
+        "height": 320,
+        "color": 7
+      }
+    }
+  ],
+  "connections": {
+    "Every 15 minutes": {
+      "main": [
+        [
+          {
+            "node": "Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Settings": {
+      "main": [
+        [
+          {
+            "node": "Read the queue",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read the queue": {
+      "main": [
+        [
+          {
+            "node": "Pick the next due video",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Pick the next due video": {
+      "main": [
+        [
+          {
+            "node": "Instagram: create Reel container",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Facebook: get Page token",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Instagram: create Reel container": {
+      "main": [
+        [
+          {
+            "node": "Wait for Instagram to process",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait for Instagram to process": {
+      "main": [
+        [
+          {
+            "node": "Instagram: check status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Instagram: check status": {
+      "main": [
+        [
+          {
+            "node": "Ready to publish?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ready to publish?": {
+      "main": [
+        [
+          {
+            "node": "Test mode?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Still processing?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Test mode?": {
+      "main": [
+        [
+          {
+            "node": "Instagram result",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Instagram: publish Reel",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Instagram result": {
+      "main": [
+        [
+          {
+            "node": "Both platforms done",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Instagram: publish Reel": {
+      "main": [
+        [
+          {
+            "node": "Instagram result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Still processing?": {
+      "main": [
+        [
+          {
+            "node": "Wait for Instagram to process",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Instagram result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run now": {
+      "main": [
+        [
+          {
+            "node": "Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Facebook: get Page token": {
+      "main": [
+        [
+          {
+            "node": "Facebook: start Reel upload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Facebook: start Reel upload": {
+      "main": [
+        [
+          {
+            "node": "Facebook: upload video from URL",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Facebook: upload video from URL": {
+      "main": [
+        [
+          {
+            "node": "Facebook: finish and publish Reel",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Facebook: finish and publish Reel": {
+      "main": [
+        [
+          {
+            "node": "Facebook result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Facebook result": {
+      "main": [
+        [
+          {
+            "node": "Both platforms done",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Both platforms done": {
+      "main": [
+        [
+          {
+            "node": "Work out the new status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Work out the new status": {
+      "main": [
+        [
+          {
+            "node": "Update the queue row",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {},
+  "pinData": {}
+}

@@ -1,0 +1,717 @@
+{
+  "name": "Triage n8n workflow errors with AI severity, alerts and a daily digest using Gemini and Gmail",
+  "nodes": [
+    {
+      "id": "6e02b977-782e-4ec7-b3ff-53b96f7a1cc9",
+      "name": "Sticky Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -700,
+        -200
+      ],
+      "parameters": {
+        "content": "## AI error triage for n8n\nEvery failed workflow is diagnosed by AI, rated by severity, logged to a data table, and either alerted right away or summarized in a morning digest. Know what broke, how bad it is and how to fix it, without opening the executions list.\n\n### Who is this for\nAnyone running several n8n workflows in production: freelancers, agencies and ops teams who need to spot real problems without drowning in alerts.\n\n### How it works\n1. **When a workflow fails** fires for every workflow that has this one set as its Error workflow.\n2. Repeats of the same error are skipped during a quiet period.\n3. Gemini returns a structured diagnosis: severity, category, whether it is temporary, the likely cause and fix steps.\n4. Every error is logged to the **n8n_error_log** data table.\n5. Critical and warning errors are emailed immediately. Everything else waits for the digest.\n6. **Every morning at 08:00** a digest summarizes the last 24 hours: counts by severity and workflow, and the most common errors.\n\n### Setup (about 10 minutes)\n1. Create a data table named **n8n_error_log** with the columns loggedAt, workflow, node, severity, category, message, cause, executionUrl (text) and transient (boolean).\n2. Add a Gemini API key (free tier works) to **Gemini**, and connect Gmail in both email nodes.\n3. Set your address in **Settings** and **Digest settings**. Choose which severities alert right away in **alertOn**.\n4. Click **Try it with a sample error** to test.\n5. Activate the workflow, then in each workflow to monitor: **Settings → Error workflow →** pick this one.\n\n### Customize\n- Swap Gmail for Slack, Telegram or Teams.\n- Change the digest time or the quiet period.\n- Error workflows only run for production executions, not manual runs in the editor.",
+        "color": 4,
+        "width": 560,
+        "height": 1040
+      }
+    },
+    {
+      "id": "ec6e516c-dec4-48ee-af4e-b712b37522a9",
+      "name": "When a workflow fails",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        220,
+        220
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "09bb5ab5-4162-4c21-bbb4-6de39d11e916",
+      "name": "Settings",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        440,
+        110
+      ],
+      "parameters": {
+        "mode": "manual",
+        "includeOtherFields": true,
+        "assignments": {
+          "assignments": [
+            {
+              "id": "s1",
+              "name": "alertEmail",
+              "value": "you@example.com",
+              "type": "string"
+            },
+            {
+              "id": "s2",
+              "name": "quietMinutes",
+              "value": 30,
+              "type": "number"
+            },
+            {
+              "id": "s3",
+              "name": "alertOn",
+              "value": "critical,warning",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "9d352fc9-bdce-4842-a43f-7f25a605e354",
+      "name": "Collect details and skip repeats",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        700,
+        110
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const d = $input.first().json;\nconst wf = d.workflow || {};\nconst ex = d.execution || {};\nconst trig = d.trigger || {};\nconst err = ex.error || trig.error || {};\nconst message = String(err.message || 'No error message');\nconst description = String(err.description || '');\nconst failedNode = ex.lastNodeExecuted || (d.trigger ? 'the trigger node' : 'unknown node');\nconst stack = String(err.stack || '').split('\\n').slice(0, 6).join('\\n');\n\n// The same error in the same workflow is only handled once per quiet period.\nconst quietMs = (Number(d.quietMinutes) || 0) * 60000;\nconst key = (wf.id || wf.name || 'unknown') + '|' + message.slice(0, 120);\nconst memory = $getWorkflowStaticData('global');\nmemory.lastSeen = memory.lastSeen || {};\nconst now = Date.now();\nif (quietMs && memory.lastSeen[key] && now - memory.lastSeen[key] < quietMs) return [];\nmemory.lastSeen[key] = now;\nfor (const k of Object.keys(memory.lastSeen)) if (now - memory.lastSeen[k] > 86400000) delete memory.lastSeen[k];\n\nreturn [{ json: {\n  alertEmail: d.alertEmail, alertOn: String(d.alertOn || 'critical,warning'),\n  workflowName: wf.name || 'Unknown workflow', failedNode, message, description, stack,\n  executionUrl: ex.url || '', loggedAt: new Date().toISOString()\n} }];"
+      }
+    },
+    {
+      "id": "46c3f449-2f84-4b38-8d7c-c4a5bc567934",
+      "name": "Diagnose and rate the error",
+      "type": "@n8n/n8n-nodes-langchain.chainLlm",
+      "typeVersion": 1.9,
+      "position": [
+        960,
+        110
+      ],
+      "parameters": {
+        "promptType": "define",
+        "hasOutputParser": true,
+        "text": "=You are an experienced n8n developer on call. A workflow just failed. Diagnose it for the person who owns it.\n\nWorkflow: {{ $json.workflowName }}\nFailed node: {{ $json.failedNode }}\nError message: {{ $json.message }}\nDetails: {{ $json.description }}\nStack (first lines):\n{{ $json.stack }}\n\nRate the severity honestly. Rate limits, timeouts and short outages are usually transient. Wrong credentials, missing resources and bad data are not."
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "1b81b38e-9c69-4e91-baf9-519f54230f31",
+      "name": "Gemini",
+      "type": "@n8n/n8n-nodes-langchain.lmChatGoogleGemini",
+      "typeVersion": 1.2,
+      "position": [
+        940,
+        330
+      ],
+      "parameters": {
+        "modelName": "models/gemini-3.1-flash-lite",
+        "options": {
+          "temperature": 0.1,
+          "maxOutputTokens": 800
+        }
+      }
+    },
+    {
+      "id": "6b1b689e-7ea4-4735-9846-a151566db877",
+      "name": "Diagnosis format",
+      "type": "@n8n/n8n-nodes-langchain.outputParserStructured",
+      "typeVersion": 1.3,
+      "position": [
+        1140,
+        330
+      ],
+      "parameters": {
+        "schemaType": "manual",
+        "inputSchema": "{\n  \"type\": \"object\",\n  \"properties\": {\n    \"severity\": {\n      \"type\": \"string\",\n      \"enum\": [\n        \"critical\",\n        \"warning\",\n        \"info\"\n      ],\n      \"description\": \"critical = data loss, money, customers or a whole process stopped; warning = needs a fix soon; info = harmless or self-healing\"\n    },\n    \"category\": {\n      \"type\": \"string\",\n      \"enum\": [\n        \"auth\",\n        \"rate_limit\",\n        \"timeout\",\n        \"bad_data\",\n        \"config\",\n        \"external_outage\",\n        \"code_bug\",\n        \"unknown\"\n      ]\n    },\n    \"transient\": {\n      \"type\": \"boolean\",\n      \"description\": \"true if it will probably succeed on its own when retried\"\n    },\n    \"cause\": {\n      \"type\": \"string\",\n      \"description\": \"likely cause in one or two plain-English sentences\"\n    },\n    \"fixSteps\": {\n      \"type\": \"array\",\n      \"items\": {\n        \"type\": \"string\"\n      },\n      \"maxItems\": 3,\n      \"description\": \"up to three concrete fix steps, most likely first\"\n    }\n  },\n  \"required\": [\n    \"severity\",\n    \"category\",\n    \"transient\",\n    \"cause\",\n    \"fixSteps\"\n  ]\n}"
+      }
+    },
+    {
+      "id": "2dc53340-3133-422a-b7ee-1752f28befa1",
+      "name": "Combine details and diagnosis",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1440,
+        110
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const e = $('Collect details and skip repeats').first().json;\nconst o = $input.first().json.output || {};\n// If the AI step failed (quota, outage), we still log and alert with safe defaults.\nconst ok = !!o.severity;\nreturn [{ json: {\n  ...e,\n  severity: ok ? o.severity : 'warning',\n  category: ok ? o.category : 'unknown',\n  transient: ok ? !!o.transient : false,\n  cause: ok ? o.cause : 'The AI diagnosis is unavailable right now. Check the error message and the failed execution.',\n  fixSteps: ok ? (o.fixSteps || []).slice(0, 3) : []\n} }];"
+      }
+    },
+    {
+      "id": "5a06b3a1-5428-46a1-b706-4b21c86fc8a4",
+      "name": "Log the error",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1660,
+        110
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "insert",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "n8n_error_log"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "loggedAt": "={{ $json.loggedAt }}",
+            "workflow": "={{ $json.workflowName }}",
+            "node": "={{ $json.failedNode }}",
+            "severity": "={{ $json.severity }}",
+            "category": "={{ $json.category }}",
+            "transient": "={{ $json.transient }}",
+            "message": "={{ $json.message.slice(0, 500) }}",
+            "cause": "={{ $json.cause }}",
+            "executionUrl": "={{ $json.executionUrl }}"
+          },
+          "schema": [
+            {
+              "id": "loggedAt",
+              "displayName": "loggedAt",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "workflow",
+              "displayName": "workflow",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "node",
+              "displayName": "node",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "severity",
+              "displayName": "severity",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "category",
+              "displayName": "category",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "transient",
+              "displayName": "transient",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "boolean",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "message",
+              "displayName": "message",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "cause",
+              "displayName": "cause",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "executionUrl",
+              "displayName": "executionUrl",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "9bedddfb-a251-4ead-bc0a-68421e14bcb9",
+      "name": "Alert right away?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1880,
+        110
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": false,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $('Combine details and diagnosis').first().json.alertOn.split(',').map(s => s.trim()).includes($('Combine details and diagnosis').first().json.severity) }}",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "2091cd67-9f25-4c8c-a51c-24d20de728f5",
+      "name": "Build the alert email",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2100,
+        110
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const e = $('Combine details and diagnosis').first().json;\nconst esc = t => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst colors = { critical: '#d93025', warning: '#e37400', info: '#1a73e8' };\nconst steps = e.fixSteps.length ? '<ol>' + e.fixSteps.map(s => '<li>' + esc(s) + '</li>').join('') + '</ol>' : '';\nconst retry = e.transient ? '<p><i>This looks temporary. Turning on <b>Retry On Fail</b> for that node will likely prevent it.</i></p>' : '';\nconst html = '<p><span style=\"background:' + (colors[e.severity] || '#555') + ';color:#fff;border-radius:4px;padding:2px 8px;font-weight:bold\">' + e.severity.toUpperCase() + '</span> &nbsp;' + esc(e.category) + '</p>'\n  + '<h3 style=\"margin:8px 0\">' + esc(e.workflowName) + ' failed at ' + esc(e.failedNode) + '</h3>'\n  + '<p><b>Error:</b> ' + esc(e.message) + '</p>'\n  + '<div style=\"background:#f4f6fb;border-radius:8px;padding:12px 14px\"><b>Likely cause:</b> ' + esc(e.cause) + steps + '</div>'\n  + retry\n  + (e.executionUrl ? '<p><a href=\"' + e.executionUrl + '\">Open the failed execution</a></p>' : '');\nreturn [{ json: { to: e.alertEmail, subject: '[' + e.severity + '] ' + e.workflowName + ' failed at ' + e.failedNode, html } }];"
+      }
+    },
+    {
+      "id": "726b66f3-fd9c-4221-baeb-8f33a04097c6",
+      "name": "Send alert email",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        2320,
+        110
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "send",
+        "sendTo": "={{ $json.to }}",
+        "subject": "={{ $json.subject }}",
+        "emailType": "html",
+        "message": "={{ $json.html }}",
+        "options": {
+          "appendAttribution": false
+        }
+      }
+    },
+    {
+      "id": "40bb740b-9a82-4319-b0e4-0f889c469a61",
+      "name": "Try it with a sample error",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "71a74dff-0aa8-4d26-935e-5e5542c82fe0",
+      "name": "Sample error",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Same shape as the data the Error Trigger sends, so you can test without breaking anything.\nreturn [{ json: {\n  workflow: { id: 'sample123', name: 'Sync new leads to CRM' },\n  execution: {\n    id: '1042',\n    url: 'https://your-n8n.example.com/workflow/sample123/executions/1042',\n    lastNodeExecuted: 'Create contact',\n    mode: 'trigger',\n    error: { message: 'The resource you are requesting could not be found', description: '404 - {\"message\":\"Pipeline 7 does not exist\"}', stack: 'NodeApiError: The resource you are requesting could not be found\\n    at HttpRequestV3.execute' }\n  }\n} }];"
+      }
+    },
+    {
+      "id": "b5725423-6358-4ee3-b2f1-951593dbe75f",
+      "name": "Every morning at 08:00",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        640
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "days",
+              "triggerAtHour": 8,
+              "triggerAtMinute": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "1559ad09-0d30-4496-a70d-6ccc15f7e4ec",
+      "name": "Digest settings",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        220,
+        640
+      ],
+      "parameters": {
+        "mode": "manual",
+        "includeOtherFields": false,
+        "assignments": {
+          "assignments": [
+            {
+              "id": "d1",
+              "name": "alertEmail",
+              "value": "you@example.com",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "ebf17c9b-5ca2-4fed-9f9e-db64ec0573fa",
+      "name": "Read the error log",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        440,
+        640
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "n8n_error_log"
+        },
+        "returnAll": true
+      },
+      "executeOnce": true,
+      "alwaysOutputData": true
+    },
+    {
+      "id": "9d28a9d3-aef9-498d-8772-b540992c66ef",
+      "name": "Summarize the last 24 hours",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        640
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const to = $('Digest settings').first().json.alertEmail;\nconst since = Date.now() - 86400000;\nconst rows = $input.all().map(i => i.json).filter(r => r && r.loggedAt && Date.parse(r.loggedAt) >= since);\nif (!rows.length) return []; // quiet day, no email\nconst esc = t => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst count = (arr, f) => arr.reduce((m, r) => { const k = f(r); m[k] = (m[k] || 0) + 1; return m; }, {});\nconst bySev = count(rows, r => r.severity || 'unknown');\nconst byWf = Object.entries(count(rows, r => r.workflow)).sort((a, b) => b[1] - a[1]);\nconst byMsg = Object.entries(count(rows, r => r.workflow + ' → ' + r.node + ': ' + String(r.message).slice(0, 90))).sort((a, b) => b[1] - a[1]).slice(0, 5);\nconst transient = rows.filter(r => r.transient === true || r.transient === 'true').length;\nconst html = '<h3>n8n errors in the last 24 hours: ' + rows.length + '</h3>'\n  + '<p>Critical: <b>' + (bySev.critical || 0) + '</b> &nbsp; Warning: <b>' + (bySev.warning || 0) + '</b> &nbsp; Info: <b>' + (bySev.info || 0) + '</b> &nbsp; Probably temporary: <b>' + transient + '</b></p>'\n  + '<h4>By workflow</h4><ul>' + byWf.map(([w, n]) => '<li>' + esc(w) + ': ' + n + '</li>').join('') + '</ul>'\n  + '<h4>Most common errors</h4><ol>' + byMsg.map(([m, n]) => '<li>' + esc(m) + ' (' + n + 'x)</li>').join('') + '</ol>';\nreturn [{ json: { to, subject: '[n8n daily] ' + rows.length + ' error(s) in the last 24 hours', html } }];"
+      }
+    },
+    {
+      "id": "230f9290-1c6b-4c41-a36a-f68e43125e60",
+      "name": "Send daily digest",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        880,
+        640
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "send",
+        "sendTo": "={{ $json.to }}",
+        "subject": "={{ $json.subject }}",
+        "emailType": "html",
+        "message": "={{ $json.html }}",
+        "options": {
+          "appendAttribution": false
+        }
+      }
+    },
+    {
+      "id": "sec-1",
+      "name": "Sticky Note1",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -60,
+        -160
+      ],
+      "parameters": {
+        "content": "### 1. Catch the failure\nRuns for every workflow that has this one set as its **Error workflow**. **Try it with a sample error** lets you test safely. Set your email, quiet period and which severities alert right away in **Settings**.",
+        "width": 660,
+        "height": 560,
+        "color": 7
+      }
+    },
+    {
+      "id": "sec-2",
+      "name": "Sticky Note2",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        640,
+        -160
+      ],
+      "parameters": {
+        "content": "### 2. Skip repeats\nThe same error in the same workflow is handled once per quiet period, so a broken schedule can't flood you.",
+        "width": 240,
+        "height": 560,
+        "color": 7
+      }
+    },
+    {
+      "id": "sec-3",
+      "name": "Sticky Note3",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        900,
+        -160
+      ],
+      "parameters": {
+        "content": "### 3. AI diagnosis\nGemini returns a structured result: severity, category, whether it is temporary, the likely cause and fix steps. Retries 3 times; if it still fails, safe defaults are used so nothing is lost.",
+        "width": 460,
+        "height": 660,
+        "color": 7
+      }
+    },
+    {
+      "id": "sec-4",
+      "name": "Sticky Note4",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1380,
+        -160
+      ],
+      "parameters": {
+        "content": "### 4. Log and alert\nEvery error is saved to the **n8n_error_log** data table. Errors with a severity listed in **alertOn** are emailed right away with a color-coded badge, the diagnosis and a link to the execution.",
+        "width": 1080,
+        "height": 560,
+        "color": 7
+      }
+    },
+    {
+      "id": "sec-5",
+      "name": "Sticky Note5",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -60,
+        520
+      ],
+      "parameters": {
+        "content": "### 5. Morning digest\nEvery day at 08:00: reads the log, summarizes the last 24 hours by severity and workflow, lists the most common errors and emails it. No errors, no email.",
+        "width": 1180,
+        "height": 340,
+        "color": 7
+      }
+    }
+  ],
+  "connections": {
+    "When a workflow fails": {
+      "main": [
+        [
+          {
+            "node": "Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Settings": {
+      "main": [
+        [
+          {
+            "node": "Collect details and skip repeats",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Collect details and skip repeats": {
+      "main": [
+        [
+          {
+            "node": "Diagnose and rate the error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Diagnose and rate the error": {
+      "main": [
+        [
+          {
+            "node": "Combine details and diagnosis",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Diagnose and rate the error",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Diagnosis format": {
+      "ai_outputParser": [
+        [
+          {
+            "node": "Diagnose and rate the error",
+            "type": "ai_outputParser",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Combine details and diagnosis": {
+      "main": [
+        [
+          {
+            "node": "Log the error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log the error": {
+      "main": [
+        [
+          {
+            "node": "Alert right away?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Alert right away?": {
+      "main": [
+        [
+          {
+            "node": "Build the alert email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build the alert email": {
+      "main": [
+        [
+          {
+            "node": "Send alert email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Try it with a sample error": {
+      "main": [
+        [
+          {
+            "node": "Sample error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sample error": {
+      "main": [
+        [
+          {
+            "node": "Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Every morning at 08:00": {
+      "main": [
+        [
+          {
+            "node": "Digest settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Digest settings": {
+      "main": [
+        [
+          {
+            "node": "Read the error log",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read the error log": {
+      "main": [
+        [
+          {
+            "node": "Summarize the last 24 hours",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Summarize the last 24 hours": {
+      "main": [
+        [
+          {
+            "node": "Send daily digest",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {},
+  "pinData": {}
+}
